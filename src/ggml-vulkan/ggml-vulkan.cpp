@@ -3668,6 +3668,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_nc_f16_f32, "mul_mat_vec_nc_f16_f32", mul_mat_vec_nc_f16_f32_len, mul_mat_vec_nc_f16_f32_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_nc_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    // CrispASR patch — GGML_OP_NORM_AFFINE: bindings are src, dst, weight, bias
+    ggml_vk_create_pipeline(device, device->pipeline_norm_affine_f32, "norm_affine_f32", norm_affine_f32_len, norm_affine_f32_data, "main", 4, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
@@ -3789,6 +3791,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     CREATE_BINARY(add, , {0}, 4)
     CREATE_BINARY(add, _norepeat, {1}, 4)
+    // CrispASR patch — spec constants {norepeat, dense}
+    const std::vector<uint32_t> add_dense_spec = {1, 1}, add_dense_row_spec = {0, 2};
+    CREATE_BINARY(add, _dense, add_dense_spec, 4)
+    CREATE_BINARY(add, _dense_row, add_dense_row_spec, 4)
     CREATE_BINARY(sub, , {0}, 3)
     CREATE_BINARY(sub, _norepeat, {1}, 3)
     CREATE_BINARY(mul, , {0}, 3)
@@ -9866,6 +9872,20 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 auto pipelines = ggml_are_same_shape(src0, src1) ? ctx->device->pipeline_add_rms_norepeat : ctx->device->pipeline_add_rms;
                 return pipelines[src0->type == GGML_TYPE_F16][src1->type == GGML_TYPE_F16][dst->type == GGML_TYPE_F16];
             } else {
+                // CrispASR patch — dense fast paths (see add.comp). The [2] (bf16) slots
+                // of the dense arrays are never created, so fall through when one is null.
+                if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ggml_are_same_shape(src0, dst)) {
+                    vk_pipeline dense = nullptr;
+                    if (ggml_are_same_shape(src0, src1)) {
+                        dense = ctx->device->pipeline_add_dense[s0][s1][d];
+                    } else if (src1->ne[0] == src0->ne[0] && ggml_nelements(src1) == src1->ne[0]) {
+                        dense = ctx->device->pipeline_add_dense_row[s0][s1][d];
+                    }
+                    if (dense != nullptr) {
+                        return dense;
+                    }
+                }
                 auto pipelines = ggml_are_same_shape(src0, src1) ? ctx->device->pipeline_add_norepeat : ctx->device->pipeline_add;
                 return pipelines[s0][s1][d];
             }
@@ -11884,6 +11904,48 @@ void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
 }
 
+// CrispASR patch — GGML_OP_NORM_AFFINE (dst = w * norm(src0, eps) + b).
+// Without this the op is CPU-only, so every LayerNorm in a graph splits it and
+// round-trips the activations through host memory: SenseVoice has 142 of them.
+void ggml_vk_norm_affine(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * w, const ggml_tensor * b, ggml_tensor * dst) {
+    VK_LOG_DEBUG("ggml_vk_norm_affine(" << src0 << ", " << w << ", " << b << ", " << dst << ")");
+
+    vk_pipeline pipeline = ctx->device->pipeline_norm_affine_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    vk_op_unary_push_constants pc = vk_op_unary_push_constants_init(src0, dst);
+    pc.param1 = ggml_get_op_params_f32(dst, 0);
+    init_pushconst_fastdiv(pc);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, src0, true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,    true);
+    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b,    true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,  true);
+
+    init_pushconst_tensor_offsets(ctx, pc, src0, nullptr, nullptr, nullptr, dst);
+    // The unary block has no slot for two more descriptor misalignments, so
+    // they ride in the spare float params as raw bits (floatBitsToUint).
+    const uint32_t w_offset = get_misalign_bytes(ctx, w) / sizeof(float);
+    const uint32_t b_offset = get_misalign_bytes(ctx, b) / sizeof(float);
+    memcpy(&pc.param2, &w_offset, sizeof(w_offset));
+    memcpy(&pc.param3, &b_offset, sizeof(b_offset));
+
+    // one workgroup per row, as GGML_OP_NORM
+    const uint32_t nr = (uint32_t)ggml_nrows(src0);
+    std::array<uint32_t, 3> elements;
+    if (nr > 262144) {
+        elements = { 512, 512, CEIL_DIV(nr, 262144) };
+    } else if (nr > 512) {
+        elements = { 512, CEIL_DIV(nr, 512), 1 };
+    } else {
+        elements = { nr, 1, 1 };
+    }
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, d_buf, w_buf, b_buf }, pc, elements);
+}
+
 void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     const int * int_op_params = (const int *)dst->op_params;
     const float * float_op_params = (const float *)dst->op_params;
@@ -13681,6 +13743,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_NORM:
         ggml_vk_norm(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_NORM_AFFINE: // CrispASR patch
+        ggml_vk_norm_affine(ctx, compute_ctx, src0, src1, src2, node);
 
         break;
     case GGML_OP_GROUP_NORM:
@@ -16993,6 +17059,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_NORM:
         case GGML_OP_L2_NORM:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+        case GGML_OP_NORM_AFFINE: // CrispASR patch
+            // norm_affine.comp takes a 1-D F32 scale and shift broadcast over the rows
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 &&
+                   ggml_nelements(op->src[1]) == op->src[0]->ne[0] &&
+                   ggml_nelements(op->src[2]) == op->src[0]->ne[0] &&
+                   ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]);
         case GGML_OP_RMS_NORM:
             return ggml_vk_is_float_elementwise(op) && op->type != GGML_TYPE_F16;
         case GGML_OP_ADD:

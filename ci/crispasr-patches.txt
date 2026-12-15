@@ -147,3 +147,16 @@
 # CUDA installs (redist component sets in CI/release, Windows and Linux) lack
 # the header; fall back to the four declarations it needs.
 1	src/ggml-cuda/ggml-cuda.cu	!__has_include(<nvml.h>)
+
+# --- Vulkan NORM_AFFINE + dense ADD (2026-12) --------------------------------
+# NORM_AFFINE had no Vulkan kernel, so every fused LayerNorm ran on the CPU and
+# split the graph (141 splits per SenseVoice slice). The dense ADD variants
+# skip the per-element index unravelling when no broadcasting is needed, or
+# when src1 is one row (a bias).
+1	src/ggml-vulkan/vulkan-shaders/norm_affine.comp	inv_std
+1	src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	norm_affine_f32
+1	src/ggml-vulkan/ggml-vulkan-types.h	pipeline_norm_affine_f32
+1	src/ggml-vulkan/ggml-vulkan-types.h	pipeline_add_dense_row
+3	src/ggml-vulkan/ggml-vulkan.cpp	GGML_OP_NORM_AFFINE
+1	src/ggml-vulkan/ggml-vulkan.cpp	CREATE_BINARY(add, _dense_row
+1	src/ggml-vulkan/vulkan-shaders/add.comp	const uint dense

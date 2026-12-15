@@ -1079,6 +1079,8 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             tensor_clone = ggml_set(ggml_ctx, src_clone[0], src_clone[1], tensor->op_params[0], tensor->op_params[1], tensor->op_params[2], tensor->op_params[3]);
         } else if (tensor->op == GGML_OP_NORM) {
             tensor_clone = ggml_norm(ggml_ctx, src_clone[0], *(float *)tensor->op_params);
+        } else if (tensor->op == GGML_OP_NORM_AFFINE) { // CrispASR patch
+            tensor_clone = ggml_norm_affine(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], *(float *)tensor->op_params);
         } else if (tensor->op == GGML_OP_GROUP_NORM) {
             const float * float_params = (const float *)tensor->op_params;
             tensor_clone = ggml_group_norm(ggml_ctx, src_clone[0], tensor->op_params[0], float_params[1]);

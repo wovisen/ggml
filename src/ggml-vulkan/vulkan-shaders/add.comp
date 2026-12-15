@@ -15,6 +15,12 @@ layout (binding = 3, std430) buffer PartialBuf {float partial_sums[];};
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 
+// CrispASR patch — skip the per-element index decomposition (an integer
+// divide) when src0 and dst are dense and the same shape:
+//   1: src1 is dense and the same shape too
+//   2: src1 is a dense vector of ne00 elements (a per-row bias)
+layout(constant_id = 1) const uint dense = 0;
+
 #if ADD_RMS
 // XXX TODO this could be sized based on number of subgroups, but that't not considered a constant
 shared FLOAT_TYPE sumsh[num_threads];
@@ -33,13 +39,23 @@ void main() {
         if (idx >= p.ne) {
             continue;
         }
-        uint i00, i01, i02, i03;
-        get_indices(idx, i00, i01, i02, i03);
+        uint a_idx, b_idx, d_idx;
+        if (dense != 0) {
+            a_idx = idx;
+            b_idx = dense == 1 ? idx : fastmod(idx, p.ne10);
+            d_idx = idx;
+        } else {
+            uint i00, i01, i02, i03;
+            get_indices(idx, i00, i01, i02, i03);
+            a_idx = src0_idx(i00, i01, i02, i03);
+            b_idx = src1_idx(i00, i01, i02, i03);
+            d_idx = dst_idx(i00, i01, i02, i03);
+        }
 
-        FLOAT_TYPE sum = A_TO_FLOAT(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]) + B_TO_FLOAT(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]);
+        FLOAT_TYPE sum = A_TO_FLOAT(data_a[get_aoffset() + a_idx]) + B_TO_FLOAT(data_b[get_boffset() + b_idx]);
         sum_sq += sum*sum;
 
-        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = FLOAT_TO_D(sum);
+        data_d[get_doffset() + d_idx] = FLOAT_TO_D(sum);
 
         idx += num_threads;
     }

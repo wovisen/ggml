@@ -1,0 +1,70 @@
+#version 450
+
+// CrispASR patch — GGML_OP_NORM_AFFINE: dst = w * norm(a, eps) + b, per row.
+//
+// One workgroup per row. Unlike norm.comp this takes the variance as the mean
+// of squared deviations in a second pass (the CPU kernel's formulation) rather
+// than E[x^2] - mean^2, which loses precision when |mean| >> std.
+//
+// w and b are 1-D F32 tensors of ne00 elements, broadcast over the rows.
+
+#include "types.glsl"
+#include "generic_unary_head.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#define BLOCK_SIZE 512
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 2) readonly buffer W {float data_w[];};
+layout (binding = 3) readonly buffer B {float data_b[];};
+
+shared float sum[BLOCK_SIZE];
+
+// Fold the per-thread partials in sum[] down to sum[0].
+void reduce(const uint tid) {
+    barrier();
+    [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sum[tid] += sum[tid + s];
+        }
+        barrier();
+    }
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (row >= p.ne01 * p.ne02 * p.ne03) { return; }
+
+    const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
+    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+    // misalignment (in elements) of the weight / bias descriptors
+    const uint w_base = floatBitsToUint(p.param2);
+    const uint b_base = floatBitsToUint(p.param3);
+
+    float acc = 0.0f;
+    for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        acc += float(data_a[a_base + i0*p.nb00]);
+    }
+    sum[tid] = acc;
+    reduce(tid);
+    const float mean = sum[0] / float(p.ne00);
+    // every thread must have read sum[0] before thread 0 overwrites it
+    barrier();
+
+    acc = 0.0f;
+    for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        const float v = float(data_a[a_base + i0*p.nb00]) - mean;
+        acc += v * v;
+    }
+    sum[tid] = acc;
+    reduce(tid);
+    const float inv_std = inversesqrt(sum[0] / float(p.ne00) + p.param1);
+
+    for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        const float v = (float(data_a[a_base + i0*p.nb00]) - mean) * inv_std;
+        data_d[d_base + i0*p.nb10] = D_TYPE(v * data_w[w_base + i0] + data_b[b_base + i0]);
+    }
+}

@@ -876,6 +876,9 @@ struct vk_device_struct {
     // [src0][src1][dst], 0=fp32,1=fp16,2=bf16, null where unsupported
     vk_pipeline pipeline_add[3][3][3];
     vk_pipeline pipeline_add_norepeat[3][3][3];
+    // CrispASR patch — dense fast paths, see add.comp
+    vk_pipeline pipeline_add_dense[3][3][3];
+    vk_pipeline pipeline_add_dense_row[3][3][3];
     vk_pipeline pipeline_sub[3][3][3];
     vk_pipeline pipeline_sub_norepeat[3][3][3];
     vk_pipeline pipeline_mul[3][3][3];
@@ -921,6 +924,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
+    vk_pipeline pipeline_norm_affine_f32; // CrispASR patch — GGML_OP_NORM_AFFINE
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
